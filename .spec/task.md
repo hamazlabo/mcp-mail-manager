@@ -317,7 +317,7 @@
   - 完了条件: テスト 3 本が通り、整理ツールのテスト（tools-organize）で IMAP 失敗時に DynamoDB が変わらないことが既存テストのとおり保たれる
   - 依存: なし
 
-- [ ] **T-037: 検索の日時範囲と差出人・宛先のプレースホルダ衝突を直す**
+- [x] **T-037: 検索の日時範囲と差出人・宛先のプレースホルダ衝突を直す**
   - 目的: `buildQuery` が、日時範囲の KeyCondition（`BETWEEN :from AND :to`）と、差出人・宛先の FilterExpression（`contains(fromLower, :from)` / `contains(toLower, :to)`）で同じプレースホルダを共用している。`from` を指定すると日時の下限が差出人の文字列になり、ValidationException か 0 件になる。`to` を指定すると `before` が効かない。日時のプレースホルダ名を分ける
   - 対応要件: REQ-010
   - 対象ファイル: src/core/search.ts, test/unit/core/search.test.ts
@@ -367,3 +367,4 @@
 | T-033 | 2026-10-31 | テスト 3 本（readOnly で全メソッドが EXAMINE / 既定は SELECT のまま / `openImapSession` が readOnly を渡す）。`fakeClient.mailboxOpen` が第 1 引数しか記録せず Red が実装後も残ったため、全引数を記録するよう修正（L-0024）。レビューで ADR-0007・design.md 3.4 の「EXAMINE でサーバが STORE を拒否する」は誤りと判明し訂正（imapflow は黙って捨てる。COPY は禁止されない。L-0025）。全 32 ファイル / 189 テスト通過 |
 | T-034 | 2026-10-31 | テスト 2 本（`openImap` を `{ readOnly: true }` で呼ぶ / 2 回の同期で初回・差分・照合を通して setFlags・move・append が 0 回、かつ既読反映・削除・新着取込が起きる）。push 前に origin/develop の Dependabot 更新（TypeScript 7.0.2、@types/node 26）へ rebase し、全 189 テスト・tsc・build・synth を確認。deploy-dev（run 41168650308、承認後）→ main 昇格 → deploy-prod（run 41168918851）とも正常性テスト込みで成功 |
 | T-035 | 2026-10-31 | テスト 3 本（3 キーのみ・パスワード無し / `status` だけで `mailboxOpen` 無し / `status` の false で例外）。実機確認はユーザの許可を得て Claude が Gmail から `contact@` 宛てにテストメールを送信。04:37 到着後、同期なしで約 12 分（33 回）`recent=1` / `unseen=8` のまま（対照）。dev 同期 Lambda の手動起動（INBOX 1 通取込、5 フォルダ照合）後も `recent=1` / `unseen=8`。DynamoDB（dev）に件名一致・`seen=false` で取込済み。Courier は `EXAMINE` で `\Recent` を保つ。requirements.md 4 章・specify.md 9 章の未決事項を閉じ、design.md 1 章に事実を追記 |
+| T-037 | 2026-10-31 | 再現テスト 1 本（式中のプレースホルダを値に解決し、範囲とフィルタが別の値を見ることを確かめる）と既存テスト 1 本の名前を更新。日時を `:since` / `:before` に分離。dev の実テーブルへの読み取り Query で修正前の ValidationException と修正後の正常応答を確認。prod の `search_messages` を smoke ユーザで直接呼び、修正前（`from` 指定で ValidationException、`to` + `before` で before が効かない）と修正後（`from` で 5 件、`from` + `before` で 4 件・最新 9/21）を確認（deploy-prod run 41172773516）。全 190 テスト通過（L-0026） |
