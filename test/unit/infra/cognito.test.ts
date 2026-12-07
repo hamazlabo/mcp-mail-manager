@@ -81,12 +81,61 @@ describe('Cognito (User Pool / domain / app client / smoke user)', () => {
     });
   });
 
-  it('registers the MCP URL as a Cognito resource server so RFC 8707 resource requests are accepted', () => {
-    // MCP クライアントは authorize / token に resource=<McpUrl> を付ける。Cognito は未登録の resource を invalid_grant で拒否する
-    template.hasResourceProperties('AWS::Cognito::UserPoolResourceServer', {
-      UserPoolId: { Ref: Match.stringLikeRegexp('UserPool') },
-      Identifier: { 'Fn::Join': ['', ['https://', { 'Fn::GetAtt': [Match.stringLikeRegexp('Facade'), 'DomainName'] }, '/mcp']] },
-      Scopes: Match.arrayWith([Match.objectLike({ ScopeName: 'access' })]),
+  it('uses the Essentials plan and enables open DCR for the code flow only (ADR-0008)', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPool', {
+      UserPoolTier: 'ESSENTIALS',
+      DcrConfiguration: { EnableStatus: 'Enabled', OpenDcrEnabled: true, OpenDcrGrantTypes: ['code'], AuthenticatedGrantTypes: [] },
+    });
+    // AllowedScopes にリソースサーバのスコープを書くとランタイムと循環するので指定しない
+    const pool = Object.values(template.findResources('AWS::Cognito::UserPool'))[0] as any;
+    expect(pool.Properties.DcrConfiguration).not.toHaveProperty('AllowedScopes');
+  });
+
+  it('attaches the pre-token function as a V2_0 Pre token generation trigger (REQ-053)', () => {
+    template.hasResourceProperties('AWS::Cognito::UserPool', {
+      LambdaConfig: {
+        PreTokenGenerationConfig: { LambdaVersion: 'V2_0', LambdaArn: { 'Fn::GetAtt': [Match.stringLikeRegexp('PreToken'), 'Arn'] } },
+      },
+    });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'mail-mcp-dev-pre-token',
+      Runtime: 'nodejs22.x',
+      Architectures: ['arm64'],
+    });
+  });
+
+  it('grants the pre-token role only cognito-idp:DescribeUserPoolClient (NFR-004)', () => {
+    const fns = template.findResources('AWS::Lambda::Function', { Properties: { FunctionName: 'mail-mcp-dev-pre-token' } });
+    const roleId = (Object.values(fns)[0] as any).Properties.Role['Fn::GetAtt'][0];
+    const policies = Object.values(template.findResources('AWS::IAM::Policy')).filter((p: any) =>
+      p.Properties.Roles.some((r: any) => r.Ref === roleId),
+    );
+    const actions = policies.flatMap((p: any) => p.Properties.PolicyDocument.Statement.flatMap((s: any) => [s.Action].flat()));
+    expect(actions).toEqual(['cognito-idp:DescribeUserPoolClient']);
+  });
+
+  it('registers the AgentCore invocation URL (= McpUrl) as a Cognito resource server so RFC 8707 resource requests are accepted', () => {
+    // MCP クライアントは authorize / token に resource=<PRM の resource> を付ける。Cognito は未登録の resource を invalid_grant で拒否する
+    const servers = Object.values(template.findResources('AWS::Cognito::UserPoolResourceServer'));
+    expect(servers).toHaveLength(1);
+    const { Identifier, UserPoolId, Scopes } = (servers[0] as any).Properties;
+    expect(UserPoolId).toEqual({ Ref: expect.stringMatching(/^UserPool/) });
+    expect(Scopes).toEqual([expect.objectContaining({ ScopeName: 'access' })]);
+    expect(Identifier).toEqual(template.findOutputs('McpUrl').McpUrl.Value);
+    // PRM の resource と同じ表記（大文字のパーセントエンコード、qualifier 付き）
+    expect(Identifier).toEqual({
+      'Fn::Join': [
+        '',
+        [
+          'https://bedrock-agentcore.ap-northeast-1.amazonaws.com/runtimes/arn%3A',
+          { Ref: 'AWS::Partition' },
+          '%3Abedrock-agentcore%3Aap-northeast-1%3A',
+          { Ref: 'AWS::AccountId' },
+          '%3Aruntime%2F',
+          { 'Fn::GetAtt': [expect.stringMatching(/^McpRuntime/), 'AgentRuntimeId'] },
+          '/invocations?qualifier=DEFAULT',
+        ],
+      ],
     });
   });
 

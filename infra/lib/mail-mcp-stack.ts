@@ -1,14 +1,13 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { ContainerImageBuild } from '@cdklabs/deploy-time-build';
 import { App, ArnFormat, Aws, CfnOutput, Duration, IgnoreMode, RemovalPolicy, Stack, StackProps } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
-import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
-import { HttpOrigin } from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Platform } from 'aws-cdk-lib/aws-ecr-assets';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import { Architecture, Runtime } from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
+import { LogGroup, RetentionDays } from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
@@ -65,8 +64,6 @@ export class MailMcpStack extends Stack {
   readonly schedulerRole: iam.Role;
   /** scheduled-send Lambda の ARN（関数名の規約から先に決める。T-031 が同名で作る） */
   readonly scheduledSendFunctionArn: string;
-  /** façade（ADR-0001）。Claude に登録する URL は `https://<domain>/mcp` */
-  readonly distribution: cloudfront.Distribution;
 
   constructor(scope: Construct, props: MailMcpStackProps) {
     super(scope, `MailMcp-${props.stage}`, {
@@ -142,8 +139,41 @@ export class MailMcpStack extends Stack {
         requireSymbols: true,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      // DCR と V2_0 の Pre token generation は Essentials 以上が必要（ADR-0008）
+      featurePlan: cognito.FeaturePlan.ESSENTIALS,
       removalPolicy,
     });
+    // DCR（open registration、認可コードフローのみ）。aws-cdk-lib 2.270 の L1 に無いので上書きで書く。
+    // AllowedScopes にリソースサーバのスコープを書くとランタイムと循環するため指定しない（ADR-0008）
+    (this.userPool.node.defaultChild as cognito.CfnUserPool).addPropertyOverride('DcrConfiguration', {
+      EnableStatus: 'Enabled',
+      OpenDcrEnabled: true,
+      OpenDcrGrantTypes: ['code'],
+      AuthenticatedGrantTypes: [],
+    });
+    // リダイレクト先の許可リストを満たすクライアントにだけトークンを発行させる（REQ-053、design.md 3.1b）
+    const preToken = new NodejsFunction(this, 'PreTokenFn', {
+      functionName: `mail-mcp-${stage}-pre-token`,
+      entry: 'src/pre-token/handler.ts',
+      handler: 'handler',
+      runtime: Runtime.NODEJS_22_X,
+      architecture: Architecture.ARM_64,
+      memorySize: 256,
+      timeout: Duration.seconds(5),
+      bundling: { format: OutputFormat.CJS, target: 'node22' },
+      logGroup: new LogGroup(this, 'PreTokenLogs', {
+        retention: RetentionDays.ONE_MONTH,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+    });
+    // リソースはプール ARN を参照すると「プール → 関数 → ポリシー → プール」と循環するのでワイルドカードにする
+    preToken.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['cognito-idp:DescribeUserPoolClient'],
+        resources: [this.formatArn({ service: 'cognito-idp', resource: 'userpool', resourceName: '*' })],
+      }),
+    );
+    this.userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION_CONFIG, preToken, cognito.LambdaVersion.V2_0);
     this.userPoolClient = this.userPool.addClient('AppClient', {
       userPoolClientName: `mail-mcp-${stage}`,
       generateSecret: false,
@@ -276,8 +306,15 @@ export class MailMcpStack extends Stack {
       agentRuntimeArtifact: agentcore.AgentRuntimeArtifact.fromEcrRepository(this.image.repository, this.image.imageTag),
       protocolConfiguration: agentcore.ProtocolType.MCP,
       networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingPublicNetwork(),
-      // JWT 検証はプラットフォームが行う（discovery URL = User Pool の openid-configuration、allowedClients = アプリクライアント）
-      authorizerConfiguration: agentcore.RuntimeAuthorizerConfiguration.usingCognito(this.userPool, [this.userPoolClient]),
+      // JWT 検証はプラットフォームが行う（discovery URL = User Pool の openid-configuration）。
+      // DCR のクライアント ID は列挙できず、自分の呼出 URL を aud に書くと循環するので、pre-token が付けるクレームで判定する（ADR-0008）
+      authorizerConfiguration: agentcore.RuntimeAuthorizerConfiguration.usingJWT(
+        `https://cognito-idp.${REGION}.amazonaws.com/${this.userPool.userPoolId}/.well-known/openid-configuration`,
+        undefined,
+        undefined,
+        undefined,
+        [agentcore.RuntimeCustomClaim.withStringValue('mcp_client_allowed', 'true')],
+      ),
       environmentVariables: {
         STAGE: stage,
         TABLE_NAME: this.table.tableName,
@@ -326,53 +363,23 @@ export class MailMcpStack extends Stack {
       schedulerRole: this.schedulerRole,
     });
 
-    // ---- façade: CloudFront + CloudFront Functions（ADR-0001 / ADR-0004、design.md 3.1b）----
-    const cognitoIssuer = `https://cognito-idp.${REGION}.amazonaws.com/${this.userPool.userPoolId}`;
-    const placeholders: Record<string, string> = {
-      __RUNTIME_ARN__: this.runtime.agentRuntimeArn,
-      __COGNITO_ISSUER__: cognitoIssuer,
-      __COGNITO_DOMAIN__: `https://${domainPrefix}.auth.${REGION}.amazoncognito.com`,
-      __JWKS_URI__: `${cognitoIssuer}/.well-known/jwks.json`,
-    };
-    // synth 時にプレースホルダを置換する（トークンを含むので Fn::Join になる）。パスはリポジトリルート基準
-    const functionCode = (file: string) => {
-      let code = readFileSync(resolve('infra/functions', file), 'utf8');
-      for (const [key, value] of Object.entries(placeholders)) code = code.split(key).join(value);
-      return cloudfront.FunctionCode.fromInline(code);
-    };
-    // viewer-response 関数は使わない: CloudFront はオリジンのエラー応答（AgentCore の 401）で viewer-response を呼ばないため、
-    // 401 の WWW-Authenticate 上書きは成立しない。代わりに viewer-request がトークン無し / 期限切れを判定して 401 を返す
-    const viewerRequest = new cloudfront.Function(this, 'ViewerRequest', {
-      code: functionCode('viewer-request.js'),
-      runtime: cloudfront.FunctionRuntime.JS_2_0,
-      comment: 'OAuth well-known + auth pre-check + /mcp rewrite to AgentCore',
-    });
-    this.distribution = new cloudfront.Distribution(this, 'Facade', {
-      comment: `mail-mcp ${stage} facade`,
-      defaultBehavior: {
-        origin: new HttpOrigin(`bedrock-agentcore.${REGION}.amazonaws.com`, {
-          protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
-          readTimeout: Duration.seconds(30),
-        }),
-        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-        functionAssociations: [{ function: viewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
-      },
-      priceClass: cloudfront.PriceClass.PRICE_CLASS_200,
-      httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
-    });
+    // ---- MCP の URL = AgentCore の呼出 URL（ADR-0008）----
+    // 401 と PRM は AgentCore が、AS メタデータ（S256・registration_endpoint）は Cognito が配る。
+    // ARN のパーセントエンコードは PRM の resource と同じ大文字表記にする
+    const mcpUrl =
+      `https://bedrock-agentcore.${REGION}.amazonaws.com/runtimes/` +
+      `arn%3A${Aws.PARTITION}%3Abedrock-agentcore%3A${REGION}%3A${Aws.ACCOUNT_ID}%3Aruntime%2F${this.runtime.agentRuntimeId}` +
+      '/invocations?qualifier=DEFAULT';
 
     // MCP クライアント（claude.ai / Claude Code）は authorize / token に resource=<McpUrl>（RFC 8707）を付ける。
     // Cognito は resource を登録済みリソースサーバの識別子と照合し、未登録だと token 交換が invalid_grant になる（ADR-0004）
     new cognito.UserPoolResourceServer(this, 'McpResourceServer', {
       userPool: this.userPool,
-      identifier: `https://${this.distribution.distributionDomainName}/mcp`,
+      identifier: mcpUrl,
       userPoolResourceServerName: 'mcp',
       scopes: [new cognito.ResourceServerScope({ scopeName: 'access', scopeDescription: 'MCP access' })],
     });
 
-    new CfnOutput(this, 'McpUrl', { value: `https://${this.distribution.distributionDomainName}/mcp` });
+    new CfnOutput(this, 'McpUrl', { value: mcpUrl });
   }
 }

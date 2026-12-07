@@ -39,17 +39,32 @@ describe('AgentCore Runtime (MCP server)', () => {
     });
   });
 
-  it('validates JWTs against the Cognito user pool and only the app client', () => {
+  it('validates JWTs against the Cognito user pool and requires the allowlist claim instead of client IDs (ADR-0008)', () => {
     template.hasResourceProperties('AWS::BedrockAgentCore::Runtime', {
       AuthorizerConfiguration: {
         CustomJWTAuthorizer: {
           DiscoveryUrl: Match.objectLike({
             'Fn::Join': ['', Match.arrayWith([Match.objectLike({ Ref: Match.stringLikeRegexp('^UserPool') })])],
           }),
-          AllowedClients: [{ Ref: Match.stringLikeRegexp('AppClient') }],
+          AllowedClients: Match.absent(),
+          AllowedAudience: Match.absent(),
+          CustomClaims: [
+            {
+              InboundTokenClaimName: 'mcp_client_allowed',
+              InboundTokenClaimValueType: 'STRING',
+              AuthorizingClaimMatchValue: { ClaimMatchOperator: 'EQUALS', ClaimMatchValue: { MatchValueString: 'true' } },
+            },
+          ],
         },
       },
     });
+  });
+
+  it('is exposed directly without a CloudFront façade', () => {
+    const cloudFront = Object.values(template.toJSON().Resources as Record<string, { Type: string }>).filter((r) =>
+      r.Type.startsWith('AWS::CloudFront::'),
+    );
+    expect(cloudFront).toEqual([]);
   });
 
   it('pulls the image built at deploy time by CodeBuild on ARM', () => {
