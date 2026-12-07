@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-/** façade の `/mcp` に Bearer トークン付きで接続した SDK クライアント */
+/** MCP の URL（AgentCore の呼出 URL）に Bearer トークン付きで接続した SDK クライアント */
 export async function connectMcp(mcpUrl: string, token: string): Promise<Client> {
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },

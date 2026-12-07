@@ -11,7 +11,8 @@ import { loadOutputs } from './outputs';
  */
 const outputs = loadOutputs();
 const mcpUrl = outputs.McpUrl;
-const facade = new URL(mcpUrl).origin;
+// User Pool ID は `<region>_<id>`
+const issuer = `https://cognito-idp.${outputs.UserPoolId.split('_')[0]}.amazonaws.com/${outputs.UserPoolId}`;
 
 // NFR-005 の上限（コールドスタートは initialize で吸収する）
 const LIMIT_MS = { fast: 2_000, read: 3_000 };
@@ -28,32 +29,31 @@ afterAll(async () => {
   await client?.close();
 });
 
-describe('REQ-051: 認証', () => {
-  it('トークン無しの POST /mcp は 401 と façade の PRM を指す WWW-Authenticate を返す', async () => {
+describe('REQ-051 / REQ-053: 認証と発見フロー（ADR-0008）', () => {
+  it('トークン無しの POST は 401 で、WWW-Authenticate の PRM が McpUrl と Cognito の issuer を広告する', async () => {
     const res = await fetch(mcpUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
     });
     expect(res.status).toBe(401);
-    expect(res.headers.get('www-authenticate')).toContain(
-      `resource_metadata="${facade}/.well-known/oauth-protected-resource"`,
-    );
-  });
+    const prmUrl = /resource_metadata="([^"]+)"/.exec(res.headers.get('www-authenticate') ?? '')?.[1];
+    expect(prmUrl).toBeDefined();
 
-  it('well-known 2 本が 200 で、PRM は /mcp を、AS メタデータは S256 を広告する', async () => {
-    const prm = await fetch(`${facade}/.well-known/oauth-protected-resource`);
+    const prm = await fetch(prmUrl!);
     expect(prm.status).toBe(200);
     const prmJson = (await prm.json()) as { resource: string; authorization_servers: string[] };
     expect(prmJson.resource).toBe(mcpUrl);
-    expect(prmJson.authorization_servers).toEqual([facade]);
+    expect(prmJson.authorization_servers).toEqual([issuer]);
+  });
 
-    const as = await fetch(`${facade}/.well-known/oauth-authorization-server`);
-    expect(as.status).toBe(200);
-    const asJson = (await as.json()) as Record<string, unknown>;
-    expect(asJson.code_challenge_methods_supported).toEqual(['S256']);
-    expect(String(asJson.authorization_endpoint)).toContain(outputs.CognitoDomain);
-    expect(String(asJson.token_endpoint)).toContain('/oauth2/token');
+  it('Cognito の openid-configuration が S256 と DCR の registration_endpoint を広告する', async () => {
+    const res = await fetch(`${issuer}/.well-known/openid-configuration`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as Record<string, unknown>;
+    expect(json.code_challenge_methods_supported).toContain('S256');
+    expect(String(json.registration_endpoint)).toContain(outputs.CognitoDomain);
+    expect(String(json.registration_endpoint)).toContain('/oauth2/register');
   });
 });
 

@@ -24,8 +24,8 @@ AI エージェント（Claude Desktop / claude.ai / Claude Code などの MCP �
 | 役割 | 実体 |
 |------|------|
 | MCP サーバ | Amazon Bedrock AgentCore Runtime 上のコンテナ（`src/mcp`）。OAuth 2.1 のトークンを AgentCore が検証する |
-| 入口 | CloudFront（`https://<配布ドメイン>/mcp`）。OAuth のディスカバリ（well-known）と認証前チェックを CloudFront Function が担う |
-| 認証 | Amazon Cognito User Pool（Managed Login）。利用者は自分（と正常性テスト用の `smoke` ユーザ）だけ、セルフサインアップ無効 |
+| 入口 | AgentCore Runtime の呼出 URL（`McpUrl`）。OAuth の発見フロー（401 → PRM → AS メタデータ）は AgentCore と Cognito が配る |
+| 認証 | Amazon Cognito User Pool（Essentials、Managed Login）。利用者は自分（と正常性テスト用の `smoke` ユーザ）だけ、セルフサインアップ無効。MCP クライアントは DCR（動的クライアント登録）で自分を登録し、Lambda `pre-token` がリダイレクト先の許可リストを満たすクライアントにだけトークンを出す |
 | 同期 | Lambda が 15 分ごとに IMAP から新着を取り込み、生メッセージを S3、メタ情報を DynamoDB に保存（検索は DynamoDB） |
 | 予約送信 | EventBridge Scheduler の一回限りスケジュールで Lambda を起動し、DynamoDB の条件付き更新で二重送信を防ぐ |
 | 設定 | Secrets Manager `mail-mcp/<stage>/mail`（IMAP / SMTP の認証情報） |
@@ -48,12 +48,12 @@ npx cdk bootstrap aws://<ACCOUNT_ID>/ap-northeast-1 --profile <profile> --contex
 npx cdk deploy --all --context stage=<dev|prod> --profile <profile> --outputs-file cdk-outputs.json
 ```
 
-初回は CodeBuild でのイメージビルドと CloudFront の作成で 10〜15 分かかります。完了すると `cdk-outputs.json` に次の出力が入ります。
+初回は CodeBuild でのイメージビルドを含めて 10〜15 分かかります。完了すると `cdk-outputs.json` に次の出力が入ります。
 
 | 出力 | 用途 |
 |------|------|
-| `McpUrl` | Claude に登録する URL（`https://<配布ドメイン>/mcp`） |
-| `UserPoolClientId` | Claude に登録する OAuth クライアント ID |
+| `McpUrl` | Claude に登録する URL（`https://bedrock-agentcore.ap-northeast-1.amazonaws.com/runtimes/<ARN>/invocations?qualifier=DEFAULT`） |
+| `UserPoolClientId` | 事前登録の OAuth クライアント ID（DCR に対応しないクライアントと正常性テスト用） |
 | `UserPoolId` / `CognitoDomain` | 自分のユーザ作成、ログイン画面のドメイン |
 | `MailSecretArn` / `TableName` / `BucketName` | 設定と保存先 |
 
@@ -101,21 +101,23 @@ aws cognito-idp admin-create-user --profile <profile> --user-pool-id <UserPoolId
 
 ## Claude に登録する
 
-Claude Desktop / claude.ai（設定 → コネクタ → カスタムコネクタを追加）:
+URL を入れるだけです。クライアントは Cognito の DCR で自分を登録してから、ブラウザで Cognito のログイン画面を開きます。
 
-| 項目 | 値 |
-|------|----|
-| リモート MCP サーバー URL | `McpUrl` |
-| OAuth クライアント ID | `UserPoolClientId` |
-| OAuth クライアントシークレット | 空欄 |
+- Claude Desktop / claude.ai: 設定 → コネクタ → カスタムコネクタを追加 → リモート MCP サーバー URL に `McpUrl`（詳細設定のクライアント ID・シークレットは空欄）
+- Claude Code: `claude mcp add --transport http mail <McpUrl>`
 
-Claude Code:
+ログインが完了すると `list_folders` などが使えます。
+
+- トークンが出るのは、リダイレクト先がすべて許可リスト（`http://localhost` / `http://127.0.0.1` の任意のポートとパス、`https://claude.ai/api/mcp/auth_callback`）に入るクライアントだけです。ほかの Web 型クライアント（ChatGPT など）は登録できてもログインで失敗します。使う場合は `src/pre-token/handler.ts` の許可リストに追加してデプロイします。
+- DCR に対応しないクライアントでは、OAuth クライアント ID に `UserPoolClientId` を入れます（登録済みのコールバックは `http://localhost:8765/callback` と claude.ai）。
+- 2026-12 より前の版（CloudFront 経由の URL）から更新した場合は、URL が変わるのでコネクタを登録し直します。
+
+DCR で登録されたクライアントは、登録したアプリ自身では更新も削除もできません。ときどき棚卸しし、不要なものは削除します。
 
 ```sh
-claude mcp add --transport http --client-id <UserPoolClientId> --callback-port 8765 mail <McpUrl>
+aws cognito-idp list-user-pool-clients --profile <profile> --user-pool-id <UserPoolId>
+aws cognito-idp delete-user-pool-client --profile <profile> --user-pool-id <UserPoolId> --client-id <ClientId>
 ```
-
-いずれもブラウザで Cognito のログイン画面が開き、完了すると `list_folders` などが使えます。コールバック URL（`https://claude.ai/api/mcp/auth_callback` と `http://localhost:8765/callback`）は登録済みです。
 
 ## 使い方
 
@@ -160,6 +162,8 @@ npx @modelcontextprotocol/inspector   # Streamable HTTP で http://localhost:800
 | 症状 | 確認すること |
 |------|--------------|
 | Claude でログインは通るのに「認証に失敗しました」 | Cognito の User Pool に `McpUrl` を識別子とするリソースサーバがあるか（CDK が作る。無いとトークン交換が `invalid_grant` になる）。CloudTrail の `Token_POST` に 400 が出る |
+| Claude のログイン後にエラーになり、接続できない | Lambda `mail-mcp-<stage>-pre-token` のログに `is not allowed` が出ていれば、クライアントのリダイレクト先が許可リストの外。上の「Claude に登録する」を参照 |
+| トークンはあるのに 401 になる | アクセストークンに `mcp_client_allowed: "true"` があるか。無ければ User Pool の Pre token generation トリガー（V2_0）が外れている |
 | 招待メールの本文が空 | HTML のみのメール。ウェブメールで HTML 表示に切り替える |
 | 送ったメールが検索に出ない | 同期は 15 分ごと。`list_folders` の `lastSyncAt` を確認する |
 | 予約が `failed` | `list_scheduled_messages` の `error` を見る。`unknown-delivery` は送信結果が確認できなかった状態で、Sent フォルダを確認してから必要なら送り直す |

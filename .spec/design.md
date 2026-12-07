@@ -11,12 +11,11 @@ flowchart LR
     CC[Claude Code / Claude Desktop]
   end
   subgraph AWS["AWS ap-northeast-1 (stack: MailMcp-<stage>)"]
-    CF[CloudFront: façade]
-    CFF[CloudFront Function: well-known 応答 / 認証事前判定 / URI 書換]
     MCP[AgentCore Runtime: mcp-server コンテナ]
     SYNC[Lambda: sync]
     SEND[Lambda: scheduled-send]
-    COG[Cognito User Pool]
+    COG[Cognito User Pool: DCR / Managed Login]
+    PRE[Lambda: pre-token（許可リスト）]
     DDB[(DynamoDB: MailTable)]
     S3[(S3: raw messages)]
     SM[Secrets Manager]
@@ -27,10 +26,10 @@ flowchart LR
     IMAP[IMAP 993 Courier]
     SMTP[SMTP 587/465 Sendmail]
   end
-  CC -- OAuth 2.1 login --> COG
-  CC -- GET /.well-known/* --> CF --> CFF
-  CC -- POST /mcp (Bearer) --> CF -- origin: bedrock-agentcore --> MCP
-  MCP -. JWT 検証 (discovery URL) .-> COG
+  CC -- DCR 登録 / OAuth 2.1 login / openid-configuration --> COG
+  COG -- トークン発行前 --> PRE
+  CC -- POST 呼出 URL (Bearer) / GET PRM --> MCP
+  MCP -. JWT 検証 (discovery URL + クレーム) .-> COG
   MCP --> DDB
   MCP --> S3
   MCP -- 整理・送信 --> IMAP
@@ -49,7 +48,7 @@ flowchart LR
 ```
 
 - MCP サーバ本体は AgentCore Runtime 上の ARM64 コンテナ（Node.js 22）で動き、`0.0.0.0:8000/mcp` をステートレス Streamable HTTP で待ち受ける（[ADR-0001](adr/0001-mcp-hosting-agentcore-runtime.md)）。トークン検証は AgentCore の JWT 認可が行う。
-- façade（CloudFront + CloudFront Function）は well-known 2 本を静的 JSON で返し、トークン無し / 期限切れの `POST /mcp` には自身の PRM を指す 401 を返し、それ以外の `POST /mcp` を AgentCore の呼出 URL へ転送する。Lambda も S3 も持たない。Claude に登録する URL は `https://<distribution>.cloudfront.net/mcp`。
+- Claude に登録する URL は AgentCore の呼出 URL `https://bedrock-agentcore.<region>.amazonaws.com/runtimes/<URL エンコード ARN>/invocations?qualifier=DEFAULT`（CDK 出力 `McpUrl`）。OAuth の発見フロー（401 → PRM → AS メタデータ）は AgentCore と Cognito がそれぞれ自分で配り、自作の well-known は持たない。クライアントは Cognito の DCR で自己登録し、Pre token generation トリガーがリダイレクト先の許可リストを強制する（[ADR-0008](adr/0008-cognito-native-discovery-dcr-allowlist.md)。2026-12 までの CloudFront façade は撤去した）。
 - MCP コンテナと 2 つの Lambda（sync / scheduled-send）は同一リポジトリの共通ライブラリ `src/core` を共有する。Lambda は `NodejsFunction`（esbuild）、コンテナは Dockerfile（esbuild で単一ファイルにバンドル）で配布する。コンテナイメージ（ARM64）は `@cdklabs/deploy-time-build` の `ContainerImageBuild` がデプロイ時に CodeBuild（ARM ランナー）でビルドして ECR へ push する（[ADR-0005](adr/0005-arm64-image-deploy-time-build.md)）。ローカル・CI に QEMU / buildx は不要。
 - Lambda・AgentCore Runtime とも VPC に置かない（NAT Gateway を避ける。AgentCore は PUBLIC ネットワークモード）。IMAP / SMTP へはインターネット経由で TLS 接続する。
 - さくらのメールボックス（Courier-IMAP / Sendmail）の制約。2026-09-19 に実サーバへ接続して確認済み:
@@ -67,8 +66,7 @@ flowchart LR
 | MCP | `@modelcontextprotocol/sdk` 1.30（Node HTTP 版 Streamable HTTP、ステートレス、JSON 応答） | 公式。AgentCore の要件（8000 番 `/mcp`、ステートレス）をそのまま満たす | 自前 JSON-RPC 実装（保守コスト大） |
 | MCP ホスティング | Amazon Bedrock AgentCore Runtime（MCP プロトコル、JWT 認可、ARM64 コンテナ）（[ADR-0001](adr/0001-mcp-hosting-agentcore-runtime.md)） | ユーザ指定。MCP ネイティブ対応と JWT 検証内蔵。従量課金 | API Gateway + Lambda、AgentCore を直接公開、AgentCore Gateway |
 | コンテナビルド | `@cdklabs/deploy-time-build`（`ContainerImageBuild`, CodeBuild ARM）（[ADR-0005](adr/0005-arm64-image-deploy-time-build.md)） | ARM64 イメージを QEMU 無しでネイティブビルド。ビルド時のみ課金。`AgentRuntimeArtifact.fromEcrRepository` に直結 | `AgentRuntimeArtifact.fromAsset` + QEMU、GitHub Actions ARM ランナーで docker push |
-| façade | CloudFront + CloudFront Function（viewer-request のみ） | Lambda・S3 を持たずに OAuth ディスカバリを成立させる。CloudFront Functions のランタイムに廃止スケジュールがない。無料枠内 | HTTP API + Lambda、REST API MOCK + 独自ドメイン（ステージパスが付くため独自ドメイン必須）、AgentCore 直接公開 |
-| 認証 | Cognito User Pool + Managed Login、AgentCore の JWT 認可（[ADR-0004](adr/0004-oauth-cognito-preregistered-client.md)） | AWS マネージド。OAuth 2.1 + PKCE。アプリ側に検証コード不要 | 静的トークン、自前 OAuth サーバ |
+| 認証 | Cognito User Pool（Essentials）+ Managed Login + DCR（open registration）、Pre token generation（V2_0）の許可リスト、AgentCore の JWT 認可（クレーム判定）（[ADR-0004](adr/0004-oauth-cognito-preregistered-client.md)、[ADR-0008](adr/0008-cognito-native-discovery-dcr-allowlist.md)） | AWS マネージド。OAuth 2.1 + PKCE。発見フローとクライアント登録が Cognito / AgentCore だけで完結し、アプリ側に検証コード不要 | 静的トークン、自前 OAuth サーバ、CloudFront façade（2026-12 に撤去）、CIMD のみ、通知のみ |
 | コンピュート（バッチ） | Lambda ×2（sync / scheduled-send） | 従量課金。Scheduler と直結 | Fargate 常駐 |
 | データストア | DynamoDB（単一テーブル、オンデマンド）+ S3（生メッセージ）（[ADR-0002](adr/0002-store-mail-in-s3-dynamodb.md)） | 憲法優先順位。個人利用量なら数十セント | IMAP パススルー、OpenSearch Serverless |
 | スケジュール | EventBridge Scheduler（rate + 一回限り at）（[ADR-0003](adr/0003-scheduled-send-eventbridge-scheduler.md)） | 1 年先まで分単位、発火まで無課金 | Step Functions Wait、SQS 遅延、毎分ポーリング |
@@ -101,6 +99,7 @@ src/
     tools/*.ts     # ツール 1 つ 1 ファイル（zod スキーマ + 実装）
   sync/handler.ts
   scheduled-send/handler.ts
+  pre-token/handler.ts   # Cognito Pre token generation（V2_0）: リダイレクト先の許可リスト
 docker/
   Dockerfile       # node:22-slim ARM64、esbuild でバンドルした dist/mcp/main.js を起動（ビルドは CodeBuild: ADR-0005）
 .dockerignore      # イメージのビルドコンテキストを dist/mcp と docker/ に限定
@@ -108,8 +107,6 @@ build.mjs          # esbuild: src/mcp/main.ts → dist/mcp/main.js
 infra/
   bin/app.ts
   lib/mail-mcp-stack.ts
-  functions/
-    viewer-request.js   # CloudFront Function: well-known 応答、認証事前判定（401）、/mcp の URI 書換
 test/
   unit/**          # vitest
   smoke/**         # npm run test:smoke
@@ -123,26 +120,29 @@ test/
   - `POST /mcp` → MCP JSON-RPC（`initialize` / `tools/list` / `tools/call`）。応答は JSON。
   - `GET /ping` → 200（ローカル起動確認用）。その他は 404。
 - **処理**: Node `http.createServer` で `0.0.0.0:8000` を待ち受け、リクエストごとに `McpServer` と `StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })` を生成して `handleRequest` に渡す。プラットフォームが付与する `Mcp-Session-Id` ヘッダは無視する（拒否しない）。
-- **認証**: AgentCore Runtime の JWT 認可（`RuntimeAuthorizerConfiguration.usingCognito(userPool, [client])` = Cognito discovery URL + allowedClients）が検証済みのリクエストのみ到達する。Cognito には `https://<façade>/mcp` を識別子とするリソースサーバを登録する（MCP クライアントが送る RFC 8707 `resource` を Cognito が受理する条件。未登録だと token 交換が `invalid_grant`）。アプリはトークンを検証・保存・ログ出力しない。
+- **認証**: AgentCore Runtime の JWT 認可（`RuntimeAuthorizerConfiguration.usingJWT(<Cognito discovery URL>, customClaims: mcp_client_allowed == "true")`）が検証済みのリクエストのみ到達する（3.1b）。アプリはトークンを検証・保存・ログ出力しない。
 - **配布**: `npm run build`（esbuild）が `dist/mcp/main.js` を生成し、`docker/Dockerfile`（`node:22-slim`, ARM64）はそれをコピーして起動する。ビルドコンテキストはリポジトリルート（`.dockerignore` で `dist/mcp` と `docker/` 以外を除外）。CDK は `new ContainerImageBuild(this, 'McpImage', { directory: '.', file: 'docker/Dockerfile', platform: Platform.LINUX_ARM64, ignoreMode: IgnoreMode.DOCKER })`（`.dockerignore` を Docker の意味論で解釈させる。GLOB だと `.env` 等のドットファイルがアセットに入る）でデプロイ時に CodeBuild（ARM）上でビルドし、`AgentRuntimeArtifact.fromEcrRepository(image.repository, image.imageTag)` で Runtime に渡す（ADR-0005）。`cdk synth` / `cdk deploy` の前に `npm run build` を実行する。`lifecycleConfiguration.idleRuntimeSessionTimeout` = 5 分。
 - **依存**: core/*, DynamoDB, S3, Secrets Manager, IMAP/SMTP, EventBridge Scheduler
 
-### 3.1b façade（CloudFront + CloudFront Function）
+### 3.1b 認可（Cognito の発見フロー・DCR・Pre token generation の許可リスト）
 
-- **責務**: Claude クライアント向けの OAuth ディスカバリと、AgentCore 呼出 URL の隠蔽。ランタイムを持たない。
-- **対応要件**: REQ-051
-- **CloudFront ディストリビューション**:
-  - オリジン: `bedrock-agentcore.ap-northeast-1.amazonaws.com`（HTTPS のみ、応答タイムアウト 30 秒）
-  - 既定ビヘイビア: 許可メソッド ALL、キャッシュポリシー `CachingDisabled`、オリジンリクエストポリシー `AllViewerExceptHostHeader`（`Authorization` / `Accept` / `Content-Type` / `Mcp-Session-Id` を転送）
-  - 価格クラス `PriceClass_200`（日本を含む）
-- **viewer-request 関数**（`infra/functions/viewer-request.js`、CDK が synth 時に `__RESOURCE_URL__` 等のプレースホルダを置換）:
-  - `GET /.well-known/oauth-protected-resource` → 200 JSON `{ resource: "<façade>/mcp", authorization_servers: ["<façade>"], bearer_methods_supported: ["header"] }`
-  - `GET /.well-known/oauth-authorization-server` → 200 JSON。`issuer` = Cognito の issuer、`authorization_endpoint` / `token_endpoint` / `revocation_endpoint` = Cognito Managed Login ドメインの `/oauth2/*`、`jwks_uri` = Cognito の JWKS、`code_challenge_methods_supported: ["S256"]`, `response_types_supported: ["code"]`, `grant_types_supported: ["authorization_code","refresh_token"]`, `token_endpoint_auth_methods_supported: ["none"]`, `scopes_supported: ["openid","email","profile"]`
-  - `POST /mcp` → `Authorization` が無ければ 401 + `WWW-Authenticate: Bearer resource_metadata="<façade>/.well-known/oauth-protected-resource"`。Bearer の JWT payload を復号し `exp` が過去または形式不正なら 401 + `error="invalid_token"`（署名・client_id の検証は AgentCore）。通れば `request.uri` を `/runtimes/<URL エンコード ARN>/invocations` に書き換え、`request.querystring.qualifier = "DEFAULT"` を付与してオリジンへ
-  - それ以外 → 404
-- **viewer-response 関数は使わない**: CloudFront はオリジンのエラー応答（`x-cache: Error from cloudfront`、AgentCore の 401 を含む）で viewer-response 関数を呼ばないため、401 の `WWW-Authenticate` 上書きは成立しない（2026-09-19 に dev で確認）。署名不正など AgentCore が返す 401 は AgentCore 自身の PRM を指すが、正規のクライアントが到達するのは期限切れ（viewer-request が先に判定）までで、実害はない。
-- **制約**: CloudFront Functions はコード 10 KB 以内、リクエスト本文を読めない（不要）。`Date` は関数開始時刻固定（exp 判定には十分）。SSE ストリーミングは使わない（JSON 応答のみ）。
-- **依存**: AgentCore Runtime（オリジン）。Cognito の値は synth 時に埋め込む
+- **責務**: MCP クライアントの自己登録とサインイン、トークンの発行先の限定、MCP サーバでのトークン受付判定。自作の well-known やプロキシは持たない（[ADR-0008](adr/0008-cognito-native-discovery-dcr-allowlist.md)）。
+- **対応要件**: REQ-051, REQ-053
+- **発見フロー**（2026-12-07 に dev で確認）:
+  1. トークン無しの `POST <McpUrl>` に、AgentCore が `401` と `WWW-Authenticate: Bearer resource_metadata="<呼出 URL>/.well-known/oauth-protected-resource?qualifier=DEFAULT"` を返す。
+  2. PRM は `resource` = 呼出 URL、`authorization_servers` = Cognito の issuer（`https://cognito-idp.<region>.amazonaws.com/<UserPoolId>`）。
+  3. クライアントは issuer の `/.well-known/openid-configuration` を読む。`code_challenge_methods_supported: ["S256"]` と、DCR を有効にした後は `registration_endpoint`（`https://<Managed Login ドメイン>/oauth2/register`）が載る。Cognito は RFC 8414 の `/.well-known/oauth-authorization-server` を返さない（issuer 側は 400、ドメイン側は 404）。
+- **ユーザプール**: `featurePlan: ESSENTIALS`（DCR と V2_0 トリガーの前提）、セルフサインアップ無効、Managed Login（v2。DCR はすべてのドメインで必須）。リソースサーバの識別子は呼出 URL（`?qualifier=DEFAULT` 付き。Claude が送る `resource` と完全一致させる。L-0020）、スコープ `access`。
+- **DCR**: `DcrConfiguration` = `EnableStatus: Enabled`、`OpenDcrEnabled: true`、`OpenDcrGrantTypes: ["code"]`（認可コードフロー。値は `OAuthFlowType`。`client_credentials` は入れない。誰でも M2M トークンを取れて課金も発生する）、`AuthenticatedGrantTypes: []`、`AllowedScopes` なし（リソースサーバのスコープを書くとユーザプール ↔ ランタイムが循環する。登録クライアントは `openid` 等の標準スコープだけ）。aws-cdk-lib 2.270 の L1 に無いので `addPropertyOverride('DcrConfiguration', ...)` で書く。
+- **Pre token generation（`src/pre-token/handler.ts`、Lambda、V2_0）**:
+  - `DescribeUserPoolClient(event.userPoolId, event.callerContext.clientId)` で `CallbackURLs` を読む（クライアント ID ごとにプロセス内でキャッシュ）。
+  - すべてのコールバックが許可リストに一致すれば、`claimsAndScopeOverrideDetails.accessTokenGeneration.claimsToAddOrOverride` に `mcp_client_allowed: "true"` を入れて返す。コールバックが無いクライアント（事前登録クライアントの `USER_PASSWORD_AUTH` など、リダイレクトしないもの）も許可する。
+  - 1 つでも外れれば例外を投げる。Cognito はトークンを発行しない（ID トークンも出ないので、利用者のメールアドレスも渡らない）。
+  - 許可リスト: `http://localhost` / `http://127.0.0.1`（任意のポートとパス。ホスト名は完全一致）、`https://claude.ai/api/mcp/auth_callback`（完全一致）。それ以外の Web 型クライアントを使うには、ここにコードで追加する。
+  - 関数ロールの権限は `cognito-idp:DescribeUserPoolClient`（リソース `userpool/*`。プール ARN を参照するとトリガー設定と循環する）だけ。
+- **AgentCore の JWT 認可**: `usingJWT(<issuer>/.well-known/openid-configuration, customClaims: [mcp_client_allowed EQUALS "true"])`。`allowedClients` は使わない（DCR のクライアント ID は列挙できない）。`allowedAudience` も使わない（呼出 URL にランタイム ID が入り、ランタイム自身の設定に書くと循環参照になる）。トリガーが呼ばれない経路ではクレームが付かないので、トークンは拒否される（fail-closed）。
+- **事前登録のアプリクライアント**: 残す。DCR に対応しないクライアント（`--client-id` で登録）と正常性テスト（`USER_PASSWORD_AUTH`）が使う。コールバック（`http://localhost:8765/callback`、claude.ai）は許可リスト内。
+- **依存**: Cognito、AgentCore Runtime
 
 MCP ツール一覧（名前は snake_case。入力は zod で定義し SDK が JSON Schema 化する）:
 
@@ -236,15 +236,16 @@ DynamoDB テーブル `MailTable-<stage>`（PK: `PK` string, SK: `SK` string, �
 
 | メソッド | パス | 入力 | 出力 | 対応要件 |
 |----------|------|------|------|----------|
-| GET | `<façade>/.well-known/oauth-protected-resource` | - | `{resource, authorization_servers:[<façade>], bearer_methods_supported:["header"]}`（CloudFront Function が生成） | REQ-051 |
-| GET | `<façade>/.well-known/oauth-authorization-server` | - | Cognito のエンドポイントを転記した AS メタデータ + `code_challenge_methods_supported:["S256"]`（CloudFront Function が生成） | REQ-051 |
-| POST | `<façade>/mcp` | JSON-RPC (`initialize`, `tools/list`, `tools/call`) + `Authorization: Bearer` | JSON-RPC 応答（AgentCore からの転送） | REQ-050 |
-| POST | `<façade>/mcp`（トークン無し / 期限切れ / 形式不正） | - | façade（viewer-request）が 401 + `WWW-Authenticate: Bearer resource_metadata="<façade>/.well-known/oauth-protected-resource"`。署名不正等は AgentCore が 401（AgentCore 自身の PRM） | REQ-051 |
+| POST | `<McpUrl>` | JSON-RPC (`initialize`, `tools/list`, `tools/call`) + `Authorization: Bearer` | JSON-RPC 応答 | REQ-050 |
+| POST | `<McpUrl>`（トークン無し / 期限切れ / 署名不正 / 許可クレーム無し） | - | AgentCore が 401 + `WWW-Authenticate: Bearer resource_metadata="<PRM の URL>"` | REQ-051, REQ-053 |
+| GET | `<PRM の URL>`（AgentCore が配る） | - | `{resource: <McpUrl>, authorization_servers: [<Cognito issuer>]}` | REQ-051 |
+| GET | `<Cognito issuer>/.well-known/openid-configuration`（Cognito が配る） | - | `code_challenge_methods_supported: ["S256"]`、`registration_endpoint` を含む | REQ-051, REQ-053 |
+| POST | `https://<Managed Login ドメイン>/oauth2/register`（Cognito の DCR） | RFC 7591 の登録要求 | `client_id` | REQ-053 |
 | POST | コンテナ内 `:8000/mcp` | 上記と同じ JSON-RPC | 同上 | REQ-050 |
 
-`<façade>` = `https://<distribution>.cloudfront.net`。
+`<McpUrl>` = `https://bedrock-agentcore.<region>.amazonaws.com/runtimes/<URL エンコード ARN>/invocations?qualifier=DEFAULT`。`<PRM の URL>` = `<McpUrl のパス>/.well-known/oauth-protected-resource?qualifier=DEFAULT`。
 
-CDK Outputs（`cdk-outputs.json`）: `McpUrl`（façade の `/mcp`）, `AgentRuntimeArn`, `UserPoolId`, `UserPoolClientId`, `CognitoDomain`, `SmokeUserSecretArn`, `MailSecretArn`。
+CDK Outputs（`cdk-outputs.json`）: `McpUrl`（AgentCore の呼出 URL）, `AgentRuntimeArn`, `UserPoolId`, `UserPoolClientId`, `CognitoDomain`, `SmokeUserSecretArn`, `MailSecretArn`。
 
 Secrets Manager `mail-mcp/<stage>/mail`（人間が値を入れる。CDK はプレースホルダで作成）。必須はカスタムドメイン・ローカル部・パスワードの 3 項目のみ:
 
@@ -272,7 +273,8 @@ Secrets Manager `mail-mcp/<stage>/mail`（人間が値を入れる。CDK はプ�
 
 | 状況 | 振る舞い | 対応要件 |
 |------|----------|----------|
-| トークン無し / 期限切れ / 形式不正 | façade の viewer-request が 401（façade の PRM を指す）を返し、オリジンに到達しない。署名不正等は AgentCore が 401 / 403 | REQ-051 |
+| トークン無し / 期限切れ / 署名不正 / 許可クレーム無し | AgentCore が 401（AgentCore の PRM を指す）を返し、コンテナに到達しない | REQ-051, REQ-053 |
+| 許可リスト外のリダイレクト先を持つクライアントがトークンを要求 | Pre token generation が例外を投げ、Cognito はトークンを発行しない | REQ-053 |
 | ツール入力のスキーマ違反 | SDK が JSON-RPC エラー（-32602）で拒否 | REQ-050 |
 | メッセージ ID が存在しない | ツール結果 `isError: true`, `message not found` | REQ-011 |
 | 宛先無し / 形式不正 | 送信せず `isError: true` | REQ-020, REQ-040 |
@@ -289,11 +291,11 @@ Secrets Manager `mail-mcp/<stage>/mail`（人間が値を入れる。CDK はプ�
 
 ## 7. セキュリティ
 
-- 認証・認可: Cognito User Pool（セルフサインアップ無効、パスワードポリシー強、MFA は任意設定、リソースサーバ `https://<façade>/mcp` を登録）。アクセストークン検証は AgentCore Runtime の JWT 認可（discovery URL = User Pool の `openid-configuration`、allowedClients = アプリクライアント ID）。façade（CloudFront）は認証を持たない。AgentCore の呼出 URL 自体が JWT 必須なので façade を迂回されても無認証では呼べない。
+- 認証・認可: Cognito User Pool（Essentials、セルフサインアップ無効、パスワードポリシー強、MFA は任意設定、リソースサーバ = 呼出 URL を登録）。クライアントは DCR（open registration、認可コードフロー `code` のみ）で自己登録できるが、Pre token generation がリダイレクト先の許可リストを満たすクライアントにだけトークンを発行し、クレーム `mcp_client_allowed: "true"` を付ける。アクセストークン検証は AgentCore Runtime の JWT 認可（discovery URL = User Pool の `openid-configuration`、customClaims = `mcp_client_allowed == "true"`）。`aud` は検証しない（循環参照のため。ユーザプールはこの MCP サーバ専用。ADR-0008）。DCR のクライアントは `ListUserPoolClients`（`ClientType: DCR`）で棚卸しする。
 - シークレット管理: IMAP/SMTP 認証情報は Secrets Manager `mail-mcp/<stage>/mail`。正常性テスト用 Cognito ユーザ `smoke` のパスワードは Secrets Manager `mail-mcp/<stage>/smoke-user-password`（CDK が生の文字列として生成。AwsCustomResource で `GetSecretValue` → `AdminCreateUser` + `AdminSetUserPassword`。動的参照 `{{resolve:secretsmanager}}` はカスタムリソースでは解決されないため使わない）。
 - 最小権限（Lambda ごとのロール）:
   - mcp-server（AgentCore 実行ロール、`bedrock-agentcore.amazonaws.com` が Assume）: ECR pull、CloudWatch Logs、DynamoDB R/W、S3 GetObject、Secrets GetSecretValue、Scheduler Create/Delete（スケジュールグループ限定）、`iam:PassRole`（scheduled-send 起動ロールのみ）。
-  - façade（CloudFront Functions）: AWS リソースへの権限を持たない。
+  - pre-token: `cognito-idp:DescribeUserPoolClient` のみ。
   - sync: DynamoDB R/W、S3 Put/Delete、Secrets GetSecretValue。
   - scheduled-send: DynamoDB R/W（Scheduled アイテムのみ）、Secrets GetSecretValue。S3 なし。Scheduler なし。
 - S3: BlockPublicAccess ALL、SSE-S3、`enforceSSL`。DynamoDB: AWS 所有キー暗号化、PITR。
@@ -307,8 +309,7 @@ Secrets Manager `mail-mcp/<stage>/mail`（人間が値を入れる。CDK はプ�
 |----------|-----------|----------------|
 | AgentCore Runtime（mcp-server） | 200 呼出 / 日 × 平均 2 秒 CPU（0.5 vCPU）≒ 1.7 vCPU-h / 月、メモリ 1 GB × セッション滞留（呼出後 120 秒でアイドル回収）≒ 20 GB-h / 月 | 0.55（0.1276 USD/vCPU-h、0.0169 USD/GB-h。アイドル時 0） |
 | ECR | イメージ 150 MB × 2 世代 | 0.03 |
-| Lambda（well-known / sync / scheduled-send） | 約 3,300 起動 / 月、512 MB × 平均 5 秒 ≒ 8,000 GB-s | 0.00（無料枠 400,000 GB-s 内） |
-| CloudFront + Functions（façade） | 6,000 リクエスト、関数呼出 12,000 | 0.00（無料枠: 1,000 万リクエスト、200 万関数呼出 / 月） |
+| Lambda（pre-token / sync / scheduled-send） | 約 3,300 起動 / 月、512 MB × 平均 5 秒 ≒ 8,000 GB-s | 0.00（無料枠 400,000 GB-s 内） |
 | DynamoDB オンデマンド | 書込 20 万 WRU、読取 100 万 RRU、保存 100 MB | 0.40 |
 | S3 | 保存 1.8 GB（1 年分）、PUT 3,000 / 月 | 0.06 |
 | EventBridge Scheduler | 3,200 発火 | 0.00（無料枠 1,400 万内） |
@@ -326,14 +327,14 @@ NFR-001（5 USD 以内、アイドル時 1 USD 未満）を満たす。dev / pro
 - ユニット (`npm test`, vitest):
   - 純粋ロジック（ids / mime / search / compose / scheduled 状態遷移 / imap の移動戦略決定）はモック無しでテストする。mailparser には実際の `.eml` フィクスチャを渡す。
   - AWS SDK は `aws-sdk-client-mock`、`imapflow` / `nodemailer` はインターフェース（`ImapSession` / `SmtpSender`）のフェイク実装で差し替える。
-  - CloudFront Function（`infra/functions/viewer-request.js`）は vitest からそのまま読み込み、`handler(event)` に viewer-request イベントを渡して、well-known の JSON、トークン無し / 期限切れの 401、`/mcp` の URI 書換を検証する。
+  - pre-token（`src/pre-token/handler.ts`）は `aws-sdk-client-mock` で `DescribeUserPoolClient` を差し替え、許可リスト内のコールバック（ループバックの任意ポート、claude.ai）でクレームが付くこと、許可リスト外（別ホスト、`localhost.<別ドメイン>`、claude.ai のパス違い・http）で例外になること、コールバック無しで許可されること、同じクライアント ID の 2 回目は API を呼ばないことを検証する。
   - mcp-server はプロセス内で `http.createServer` を起動し、SDK のクライアント（Streamable HTTP）から `initialize` / `tools/list` を実行して検証する（`Mcp-Session-Id` 付きリクエストが拒否されないことを含む）。
   - 静的テスト: `src/` に `expunge` を含む呼出が無いこと（REQ-032）。
   - 読み取り専用（REQ-005）: `ImapFlowSession` を `readOnly: true` で作ると、全メソッドの `mailboxOpen` が `{ readOnly: true }` で呼ばれる。既定では従来どおりオプション無しで呼ばれる。`runSync` は `openImap` を `{ readOnly: true }` で呼び、初回取込・差分取込・照合を含む 1 回の実行で、フェイク IMAP に `setFlags` / `move` / `append` が記録されない。本文取得は `fetchAll` の `source: true` で、これは imapflow が `BODY.PEEK[]` に変換する。
-  - CDK assertions: スタック名の stage 切替、S3 BlockPublicAccess、TTL・ライフサイクル、各 Lambda のロール分離、アラームの存在。
+  - CDK assertions: スタック名の stage 切替、S3 BlockPublicAccess、TTL・ライフサイクル、各 Lambda のロール分離、アラームの存在、ユーザプールの Essentials / DcrConfiguration / V2_0 トリガー、AgentCore の customClaims、CloudFront リソースが無いこと。
 - 統合: Docker で GreenMail（IMAP/SMTP フェイク）を起動し、`ImapSession` / `SmtpSender` の実装を検証する（`npm run test:integration`、CI 必須ではない。ローカル任意）。コンテナはローカルでは `npm run build && docker build -f docker/Dockerfile .`（ホストのアーキテクチャ）の後 `docker run -p 8000:8000` で起動し、MCP Inspector で疎通確認できる（ARM64 ビルドはデプロイ時に CodeBuild が行う: ADR-0005）。
 - 正常性テスト (`npm run test:smoke`): デプロイ後に dev / prod へ実行する。`CDK_OUTPUTS_FILE` から URL / Cognito 情報を読み、Secrets Manager の smoke-user-password で `InitiateAuth (USER_PASSWORD_AUTH)` によりアクセストークンを得る。対象ユースケース:
-  - REQ-051: トークン無しで façade の `POST /mcp` → 401 + façade の PRM を指す WWW-Authenticate、well-known 2 本が 200 で PKCE が広告されている。
+  - REQ-051 / REQ-053: トークン無しで `POST <McpUrl>` → 401 + PRM を指す WWW-Authenticate。PRM の `resource` が McpUrl、`authorization_servers` が Cognito の issuer。issuer の `openid-configuration` に S256 と `registration_endpoint` がある。
   - REQ-050: `initialize` と `tools/list` が成功し 13 ツールが含まれる。
   - REQ-012 / REQ-010 / REQ-011: `list_folders` → `search_messages`（limit 5）→ 先頭の `get_message`（同期済みメールが 0 件なら検索の空応答までで合格）。
   - REQ-040 / REQ-041: `schedule_message`（sendAt = 11 か月後、宛先 = `smoke-test@example.invalid`。正常性テストはメール設定のシークレットを読まないため自分のアドレスは使わない）→ `list_scheduled_messages` に pending で現れる → `cancel_scheduled_message`。実送信は発生しない（取消に失敗しても宛先ドメインが無効なので届かない）。
@@ -359,7 +360,7 @@ CDK は `--context stage=<dev|prod>` でスタック名 `MailMcp-<stage>` とパ
 
 CI/CD テンプレートへの追加: 3 ワークフローとも `npm ci` の後に `npm run build` を入れる（Dockerfile が `dist/mcp/main.js` を参照するため。ADR-0005 により QEMU / buildx は不要）。OIDC デプロイロールは CDK ブートストラップロールに加え `iam:CreateServiceLinkedRole`（AgentCore の SLR 作成）を許可する。OIDC プロバイダとデプロイロールは `infra/bootstrap/github-oidc.yaml`（CloudFormation）で各アカウントに作成する。
 
-デプロイ後に人間が行う一回限りの作業（README に記載）: Secrets Manager `mail-mcp/<stage>/mail` の値設定、Cognito に開発者ユーザを作成、Claude Code / Desktop へ登録（`claude mcp add --transport http --client-id <UserPoolClientId> --callback-port 8765 mail <McpUrl>`）。
+デプロイ後に人間が行う一回限りの作業（README に記載）: Secrets Manager `mail-mcp/<stage>/mail` の値設定、Cognito に開発者ユーザを作成、Claude Code へ登録（`claude mcp add --transport http mail <McpUrl>`。DCR でクライアントを自己登録する）、claude.ai はカスタムコネクタに McpUrl を入れる。
 
 ## 10. 要件トレーサビリティ
 
@@ -384,7 +385,8 @@ CI/CD テンプレートへの追加: 3 ワークフローとも `npm ci` の後
 | REQ-042 | scheduled-send, scheduled.ts | ユニット（同時発火で送信 1 回） |
 | REQ-043 | scheduled-send | ユニット（再試行、unknown-delivery） |
 | REQ-050 | mcp/main.ts, mcp/server.ts, infra（AgentCore Runtime） | ユニット（initialize / tools/list をプロセス内 HTTP で実行）、CDK assertions（protocol MCP）、正常性テスト |
-| REQ-051 | infra/functions/viewer-request.js, infra（JWT 認可設定、CloudFront） | ユニット（関数の入出力）、CDK assertions（allowedClients、discovery URL、Function の関連付け）、正常性テスト（無トークン 401） |
+| REQ-051 | infra（JWT 認可設定、リソースサーバ） | CDK assertions（discovery URL、customClaims、識別子 = McpUrl）、正常性テスト（無トークン 401、PRM、openid-configuration） |
+| REQ-053 | pre-token/handler.ts, infra（DcrConfiguration、トリガー） | ユニット（許可リスト）、CDK assertions、正常性テスト（registration_endpoint）、dev での CLI 確認（許可リスト外のクライアントにトークンが出ない） |
 | REQ-052 | logger.ts, secrets.ts, 各ツールのエラー整形 | ユニット（エラーメッセージにパスワードが含まれない） |
 | NFR-001 | 本書 8 章 | 設計レビュー |
 | NFR-002 | infra（TTL、ライフサイクル） | CDK assertions |
@@ -397,10 +399,11 @@ CI/CD テンプレートへの追加: 3 ワークフローとも `npm ci` の後
 
 ## 11. 関連 ADR
 
-- [ADR-0001](adr/0001-mcp-hosting-agentcore-runtime.md): MCP サーバを Amazon Bedrock AgentCore Runtime でホストし、CloudFront の façade を前段に置く（憲法 2 章の例外）
+- [ADR-0001](adr/0001-mcp-hosting-agentcore-runtime.md): MCP サーバを Amazon Bedrock AgentCore Runtime でホストし、CloudFront の façade を前段に置く（憲法 2 章の例外。façade は ADR-0008 で撤去）
 - [ADR-0002](adr/0002-store-mail-in-s3-dynamodb.md): 受信メールを IMAP から定期同期し S3 + DynamoDB に保管する
 - [ADR-0003](adr/0003-scheduled-send-eventbridge-scheduler.md): 予約送信を EventBridge Scheduler の一回限りスケジュールと DynamoDB 条件付き更新で実現する
-- [ADR-0004](adr/0004-oauth-cognito-preregistered-client.md): MCP クライアント認証を OAuth 2.1 + Amazon Cognito（事前登録アプリクライアント、AgentCore JWT 認可）にする
+- [ADR-0004](adr/0004-oauth-cognito-preregistered-client.md): MCP クライアント認証を OAuth 2.1 + Amazon Cognito（事前登録アプリクライアント、AgentCore JWT 認可）にする（façade の well-known と client ID による束縛は ADR-0008 で置換）
 - [ADR-0005](adr/0005-arm64-image-deploy-time-build.md): MCP コンテナの ARM64 イメージを `@cdklabs/deploy-time-build`（CodeBuild）でデプロイ時にビルドする
 - [ADR-0006](adr/0006-message-id-includes-folder.md): メッセージ id をフォルダ込みで導出し、移動は「旧レコード削除 + 新レコード作成」にする
 - [ADR-0007](adr/0007-sync-opens-folders-read-only.md): 同期ジョブは IMAP フォルダを読み取り専用（EXAMINE）で開く
+- [ADR-0008](adr/0008-cognito-native-discovery-dcr-allowlist.md): façade を撤去し、Cognito ネイティブの発見フローと DCR（open registration）に、リダイレクト先の許可リストを組み合わせる

@@ -211,9 +211,18 @@
 - **要件**: IF リクエストに有効な OAuth 2.1 アクセストークン（Bearer）が含まれない場合, THEN MCP サーバは HTTP 401 と `WWW-Authenticate` ヘッダ（Protected Resource Metadata の所在）を返し、いかなるツールも実行してはならない。The MCP サーバ shall MCP Authorization 仕様に従い `/.well-known/oauth-protected-resource` を公開し、認可サーバとして Amazon Cognito を使用しなければならない。
 - **理由**: 禁止事項「認証されていないクライアントからのツール実行」。Claude Desktop / Claude Code のコネクタ登録でブラウザログインが使える。
 - **受け入れ基準**:
-  - [ ] 認証ヘッダ無し・署名不正・期限切れ・audience 不一致のそれぞれで 401 が返り、ツール処理が呼ばれない。
+  - [ ] 認証ヘッダ無し・署名不正・期限切れ・許可クレーム（REQ-053）無しのそれぞれで 401 が返り、ツール処理が呼ばれない（ADR-0008: `aud` は CloudFormation の循環参照のため AgentCore では検証しない）。
   - [ ] Claude Code に URL を登録すると OAuth のブラウザログインが起動し、完了後に `tools/list` が成功する。
   - [ ] Cognito のユーザは開発者 1 名のみで、セルフサインアップは無効である。
+
+### REQ-053: クライアントの自己登録と、リダイレクト先の許可リスト
+
+- **要件**: The system shall MCP クライアントが OAuth 動的クライアント登録（RFC 7591）で自身を登録できるようにしなければならない。IF 登録されたクライアントのリダイレクト先（コールバック URL）に許可リスト（ループバックの `http://localhost` / `http://127.0.0.1`、`https://claude.ai/api/mcp/auth_callback`）外のものが含まれる場合, THEN Cognito はそのクライアントにトークンを発行してはならず、MCP サーバはそのクライアント向けのトークンを受け付けてはならない。
+- **理由**: 利用者が client ID を手入力せずに接続できるようにする（2026-12-07 の利用者判断）。open registration では攻撃者が自分のリダイレクト先でクライアントを登録し、サインイン済みの利用者に認可 URL を踏ませて認可コードを横取りできるため、送り先を限定する（ADR-0008、Issue #14 の対策 ii）。
+- **受け入れ基準**:
+  - [ ] `openid-configuration` に `registration_endpoint` があり、client ID なしで Claude Code / claude.ai から接続できる。
+  - [ ] 許可リスト外のコールバックを持つクライアントでは、サインインしてもトークンが発行されない。
+  - [ ] 許可リスト内のコールバックだけを持つクライアントに発行されたアクセストークンには `mcp_client_allowed: "true"` があり、MCP サーバはこのクレームの無いトークンを 401 にする。
 
 ### REQ-052: メールサーバ認証情報の隔離
 

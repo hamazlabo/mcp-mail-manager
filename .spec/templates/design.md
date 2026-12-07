@@ -57,10 +57,11 @@ flowchart LR
 
 - 認証・認可: {{IAM / Cognito など}}
 - MCP の OAuth 2.1（Cognito を認可サーバにする場合のみ）:
-  - Cognito は（2026-09 時点）RFC 8414 メタデータと DCR を持たず、`openid-configuration` に `code_challenge_methods_supported` も無い（Claude Code は PKCE 非対応とみなして失敗する）。MCP サーバと同一オリジンで `/.well-known/oauth-protected-resource` と `/.well-known/oauth-authorization-server`（`code_challenge_methods_supported: ["S256"]` を明示）を返し、client ID とコールバック URL は事前登録する。
-  - PRM の `authorization_servers` はパス無しの URL にする（パス付きだと well-known はパスの前に挿入して探される。API Gateway REST API はステージパスが付くため独自ドメインが要る）。
-  - MCP サーバの URL（PRM の `resource`）を識別子にしたリソースサーバを登録する。未登録だと、authorize に `resource` を付けたフローの token 交換が `invalid_grant` になる。検証は well-known の確認で終えず、`resource` 付きの認可コードフローを token 交換まで通す。
-  - 401 の `WWW-Authenticate` は自前の PRM を指す。前段の CloudFront でオリジンの 401 を書き換えることはできない（viewer-response 関数はオリジンの 4xx/5xx で呼ばれない）ため、viewer-request で先に 401 を返す。
+  - Cognito は 2026-11 から DCR（RFC 7591。Essentials 以上、Managed Login 必須）と CIMD に対応し、`openid-configuration` に `code_challenge_methods_supported: ["S256"]` と、DCR を有効にすると `registration_endpoint` が載る。RFC 8414 の `/.well-known/oauth-authorization-server` は返さない（MCP クライアントは OIDC discovery も試す）。自作の well-known やプロキシは置かない。
+  - AgentCore Runtime は 401 と PRM（`resource` = 呼出 URL、`authorization_servers` = Cognito の issuer）を自分で返す。自前のサーバで PRM を返す場合も、`authorization_servers` は Cognito の issuer にする。
+  - MCP サーバの URL（PRM の `resource`。パーセントエンコードの大小やクエリまで完全一致）を識別子にしたリソースサーバを登録する。未登録だと、authorize に `resource` を付けたフローの token 交換が `invalid_grant` になる。検証は well-known の確認で終えず、`resource` 付きの認可コードフローを token 交換まで通す。
+  - open DCR では、誰でもリダイレクト先を決めてクライアントを作れる。ログイン状態はプール内で共有され、同意画面も無いので、攻撃者のクライアントに認可コードを渡されうる。Pre token generation（V2_0）でクライアントの `CallbackURLs` を許可リストと照合し、通ったクライアントのアクセストークンにだけクレームを付け、MCP サーバ側でそのクレームを必須にする（fail-closed）。`OpenDcrGrantTypes` の値は `OAuthFlowType`（`code`）で、`client_credentials` は入れない。
+  - AgentCore の `allowedAudience` に自分の呼出 URL を書くと、ランタイム ID がデプロイ時に決まるため循環参照になる。`allowedClients` は DCR のクライアントを列挙できない。
 - シークレット管理: {{Secrets Manager / SSM}}
 - 最小権限: {{}}
 

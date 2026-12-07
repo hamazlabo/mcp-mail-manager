@@ -10,8 +10,8 @@
 
 ## 対象範囲
 
-- `src/` 配下の MCP サーバ、同期処理、予約送信
-- `infra/` 配下の CDK スタックと CloudFront 関数
+- `src/` 配下の MCP サーバ、同期処理、予約送信、トークン発行前の許可リスト（`src/pre-token`）
+- `infra/` 配下の CDK スタック（Cognito の DCR 設定と、AgentCore の JWT 認可を含む）
 - `.github/workflows/` の CI/CD
 
 依存ライブラリ自体の脆弱性は、そのライブラリのプロジェクトへ報告してください。Dependabot による更新 PR で追従します。

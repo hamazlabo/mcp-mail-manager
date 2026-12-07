@@ -317,13 +317,63 @@
   - 完了条件: テスト 3 本が通り、整理ツールのテスト（tools-organize）で IMAP 失敗時に DynamoDB が変わらないことが既存テストのとおり保たれる
   - 依存: なし
 
-- [ ] **T-037: 検索の日時範囲と差出人・宛先のプレースホルダ衝突を直す**
+- [x] **T-037: 検索の日時範囲と差出人・宛先のプレースホルダ衝突を直す**
   - 目的: `buildQuery` が、日時範囲の KeyCondition（`BETWEEN :from AND :to`）と、差出人・宛先の FilterExpression（`contains(fromLower, :from)` / `contains(toLower, :to)`）で同じプレースホルダを共用している。`from` を指定すると日時の下限が差出人の文字列になり、ValidationException か 0 件になる。`to` を指定すると `before` が効かない。日時のプレースホルダ名を分ける
   - 対応要件: REQ-010
   - 対象ファイル: src/core/search.ts, test/unit/core/search.test.ts
   - 最初に書くテスト（再現）: `from` と `to` を指定しても、BETWEEN の値が since / before の ISO 文字列のままで、フィルタの値が小文字化した差出人・宛先になる（search.test.ts の、壊れた値を固定している期待を改める）
   - 完了条件: テストが通り、prod で `search_messages` に `from` を指定して結果が返る（手動確認）
   - 依存: なし
+
+## フェーズ 8: Cognito ネイティブの発見フローと DCR（ADR-0008、Issue #14）
+
+- [x] **T-038: Pre token generation でリダイレクト先の許可リストを強制する**
+  - 目的: `src/pre-token/handler.ts` を作る（design.md 3.1b）。V2_0 イベントの `userPoolId` と `callerContext.clientId` で `DescribeUserPoolClient` を呼び（結果はクライアント ID ごとにプロセス内でキャッシュ）、`CallbackURLs` がすべて許可リストに一致すれば、アクセストークンに `mcp_client_allowed: "true"` を足して返す。1 つでも外れれば例外にしてトークンを発行させない
+  - 対応要件: REQ-053, REQ-051
+  - 対象ファイル: src/pre-token/handler.ts, test/unit/pre-token/handler.test.ts
+  - 最初に書くテスト: 許可リスト内のコールバックだけ（`http://localhost:8765/callback`、`http://localhost/callback`、`http://127.0.0.1:53682/cb`、`https://claude.ai/api/mcp/auth_callback`）のクライアントでクレームが付く / `https://evil.example/cb` を 1 つでも含むと例外 / `http://localhost.evil.example/cb`、`https://claude.ai/api/mcp/auth_callback/x`、`http://claude.ai/api/mcp/auth_callback` は不許可 / コールバックが無いクライアントはクレームが付く / 同じクライアントの 2 回目は `DescribeUserPoolClient` を呼ばない
+  - 完了条件: テストが通る
+  - 依存: なし
+
+- [x] **T-039: ユーザプールに DCR と Pre token generation トリガーを設定する**
+  - 目的: UserPool に `featurePlan: ESSENTIALS` を明示し、`DcrConfiguration`（`EnableStatus: Enabled`、`OpenDcrEnabled: true`、`OpenDcrGrantTypes: [code]`（認可コードフロー。値は `OAuthFlowType`）、`AuthenticatedGrantTypes: []`、`AllowedScopes` なし）を `addPropertyOverride` で設定する。T-038 の関数を `NodejsFunction`（ARM64、Node.js 22）で作り、`addTrigger(PRE_TOKEN_GENERATION_CONFIG, fn, LambdaVersion.V2_0)` で関連付ける。関数ロールには `cognito-idp:DescribeUserPoolClient`（リソースは `userpool/*`。プール ARN を参照すると循環するため）だけを付ける
+  - 対応要件: REQ-053, NFR-004
+  - 対象ファイル: infra/lib/mail-mcp-stack.ts, test/unit/infra/cognito.test.ts
+  - 最初に書くテスト: CDK assertions で、`UserPoolTier` が `ESSENTIALS` / `DcrConfiguration` が上の値 / `LambdaConfig.PreTokenGenerationConfig.LambdaVersion` が `V2_0` / 関数ロールの許可が `cognito-idp:DescribeUserPoolClient` だけ
+  - 完了条件: テストが通り、`cdk synth --context stage=dev` が成功する
+  - 依存: T-038
+
+- [x] **T-040: façade を撤去し、AgentCore Runtime を直接公開する**
+  - 目的: CloudFront の Distribution と CloudFront Function、`infra/functions/viewer-request.js` を削除する。AgentCore の認可を `RuntimeAuthorizerConfiguration.usingJWT(<Cognito discovery URL>, undefined, undefined, undefined, [RuntimeCustomClaim.withStringValue('mcp_client_allowed', 'true')])` にする。リソースサーバの識別子と CDK 出力 `McpUrl` を、呼出 URL `https://bedrock-agentcore.<region>.amazonaws.com/runtimes/<URL エンコード ARN>/invocations?qualifier=DEFAULT` にする（ARN は `arn%3A<partition>%3Abedrock-agentcore%3A<region>%3A<account>%3Aruntime%2F<agentRuntimeId>` を `Fn::Join` で組み立てる）
+  - 対応要件: REQ-050, REQ-051
+  - 対象ファイル: infra/lib/mail-mcp-stack.ts, infra/functions/viewer-request.js（削除）, test/unit/infra/cloudfront.test.ts（削除）, test/unit/infra/functions.test.ts（削除）, test/unit/infra/agentcore.test.ts, test/unit/infra/cognito.test.ts
+  - 最初に書くテスト: CDK assertions で、`AWS::CloudFront::*` が 0 個 / Runtime の `CustomJWTAuthorizer` に `AllowedClients` が無く、`CustomClaims` が `mcp_client_allowed` の `EQUALS "true"` 1 つ / リソースサーバの識別子と `McpUrl` 出力が同じ呼出 URL
+  - 完了条件: テストが通り、`cdk synth --context stage=dev` が成功する
+  - 依存: T-039
+
+- [x] **T-041: 正常性テストを直接公開の形に合わせる**
+  - 目的: REQ-051 の正常性テストを、AgentCore と Cognito の発見フローに合わせる（design.md 9 章）。トークン無しの `POST <McpUrl>` が 401 で、`WWW-Authenticate` の `resource_metadata` が指す PRM の `resource` が `McpUrl`、`authorization_servers` が Cognito の issuer / issuer の `openid-configuration` に `S256` と `registration_endpoint` がある。ツール呼出は従来どおり smoke ユーザのトークンで行う（T-038 のトリガーがクレームを付ける）
+  - 対応要件: REQ-051, REQ-053, NFR-006
+  - 対象ファイル: test/smoke/mcp.smoke.test.ts, test/smoke/mcp-client.ts
+  - 最初に書くテスト: 上の正常性テスト。デプロイ前の dev（façade）に対して失敗することを確かめる
+  - 完了条件: T-043 のデプロイ後の dev で正常性テストが通る
+  - 依存: T-040
+
+- [x] **T-042: ドキュメントを直接公開と DCR に合わせる**
+  - 目的: README（仕組み、Claude への登録は URL だけ、DCR クライアントの棚卸し、許可リストにない Web 型クライアントの扱い、トラブルシューティング）、SECURITY.md、`docs/architecture.drawio` / `.svg`、`.spec/templates/design.md`（Cognito の well-known を補う記述）を改める
+  - 対応要件: NFR-004
+  - 対象ファイル: README.md, SECURITY.md, docs/architecture.drawio, docs/architecture.svg, .spec/templates/design.md
+  - 最初に書くテスト: -（文書）
+  - 完了条件: façade・`--client-id`・`--callback-port` の記述が残っていない（`grep` で確認）
+  - 依存: T-040
+
+- [x] **T-043: dev での検証（一部手動確認）**
+  - 目的: 作業ブランチを手元から dev にデプロイし（`npx cdk deploy --all --context stage=dev --profile mail-manager_dev --outputs-file cdk-outputs.json`。`develop` への push は prod まで進むので使わない）、正常性テストを通す。続けて CLI で許可リストを確かめる: open registration で `https://evil.example/cb` のクライアントと `http://localhost/callback` のクライアントを登録し、管理者 API でそれぞれに `ALLOW_USER_PASSWORD_AUTH` を足して smoke ユーザで `InitiateAuth` する。前者はトリガーが拒否し、後者はトークンに `mcp_client_allowed` が付くことを確かめ、作ったクライアントを削除する。最後に、Claude Code（`claude mcp add --transport http mail-dev <McpUrl>`、client ID なし）と claude.ai のカスタムコネクタで、DCR → ログイン → `tools/list` が通ることを人間が確認する
+  - 対応要件: REQ-050, REQ-051, REQ-053
+  - 対象ファイル: -（dev 環境）
+  - 最初に書くテスト: -（T-041 の正常性テスト）
+  - 完了条件: 正常性テストが通る / 拒否と許可の両方を CLI で確認 / 人間が Claude Code と claude.ai で接続を確認。リソースサーバ識別子・`resource` 付きの認可コードフロー・DCR のいずれかが通らない場合は、ADR-0008 の選択肢 C に切り替えて ADR を改める
+  - 依存: T-041, T-042
 
 ## 完了ログ
 
@@ -367,3 +417,10 @@
 | T-033 | 2026-10-31 | テスト 3 本（readOnly で全メソッドが EXAMINE / 既定は SELECT のまま / `openImapSession` が readOnly を渡す）。`fakeClient.mailboxOpen` が第 1 引数しか記録せず Red が実装後も残ったため、全引数を記録するよう修正（L-0024）。レビューで ADR-0007・design.md 3.4 の「EXAMINE でサーバが STORE を拒否する」は誤りと判明し訂正（imapflow は黙って捨てる。COPY は禁止されない。L-0025）。全 32 ファイル / 189 テスト通過 |
 | T-034 | 2026-10-31 | テスト 2 本（`openImap` を `{ readOnly: true }` で呼ぶ / 2 回の同期で初回・差分・照合を通して setFlags・move・append が 0 回、かつ既読反映・削除・新着取込が起きる）。push 前に origin/develop の Dependabot 更新（TypeScript 7.0.2、@types/node 26）へ rebase し、全 189 テスト・tsc・build・synth を確認。deploy-dev（run 41168650308、承認後）→ main 昇格 → deploy-prod（run 41168918851）とも正常性テスト込みで成功 |
 | T-035 | 2026-10-31 | テスト 3 本（3 キーのみ・パスワード無し / `status` だけで `mailboxOpen` 無し / `status` の false で例外）。実機確認はユーザの許可を得て Claude が Gmail から `contact@` 宛てにテストメールを送信。04:37 到着後、同期なしで約 12 分（33 回）`recent=1` / `unseen=8` のまま（対照）。dev 同期 Lambda の手動起動（INBOX 1 通取込、5 フォルダ照合）後も `recent=1` / `unseen=8`。DynamoDB（dev）に件名一致・`seen=false` で取込済み。Courier は `EXAMINE` で `\Recent` を保つ。requirements.md 4 章・specify.md 9 章の未決事項を閉じ、design.md 1 章に事実を追記 |
+| T-037 | 2026-10-31 | 再現テスト 1 本（式中のプレースホルダを値に解決し、範囲とフィルタが別の値を見ることを確かめる）と既存テスト 1 本の名前を更新。日時を `:since` / `:before` に分離。dev の実テーブルへの読み取り Query で修正前の ValidationException と修正後の正常応答を確認。prod の `search_messages` を smoke ユーザで直接呼び、修正前（`from` 指定で ValidationException、`to` + `before` で before が効かない）と修正後（`from` で 5 件、`from` + `before` で 4 件・最新 9/21）を確認（deploy-prod run 41172773516）。全 190 テスト通過（L-0026） |
+| T-038 | 2026-12-07 | テスト 10 本（許可リスト内 4 種でクレーム付与と DescribeUserPoolClient の引数 / 許可リスト外 6 種（別ホスト、`localhost.<別ドメイン>`、claude.ai のパス違い・http、https の localhost、URL でない文字列）で例外 / コールバック無しで許可 / 2 回目は API を呼ばない / 拒否も 2 回目まで維持）。Red（モジュール無し）→ Green |
+| T-039 | 2026-12-07 | テスト 3 本（Essentials + DcrConfiguration（AllowedScopes 無し）/ V2_0 トリガーと ARM64・Node.js 22 の関数 / 関数ロールのインラインポリシーは DescribeUserPoolClient だけ）。`OpenDcrGrantTypes` の値は `OAuthFlowType`（`code`）で、`authorization_code` ではないことを AWS SDK の型定義で確認し、spec を訂正。`cdk synth --context stage=dev` 成功（CDK 同梱の CFN スキーマが古く DcrConfiguration は警告。実 CloudFormation の `describe-type` には存在）。pre-token のバンドルは 2.4 KB（SDK はランタイム同梱を使う） |
+| T-040 | 2026-12-07 | テスト 3 本を更新・追加（CustomJWTAuthorizer は AllowedClients / AllowedAudience 無しで CustomClaims = `mcp_client_allowed` EQUALS `"true"` / CloudFront リソース 0 個 / リソースサーバ識別子 = `McpUrl` 出力 = 大文字パーセントエンコードの呼出 URL）。cloudfront.test.ts・functions.test.ts・viewer-request.js を削除し、孤児の import と `distribution` を除去。dev の PRM の `resource` が同じ表記（`%3A` / `%2F`、`?qualifier=DEFAULT`）であることを curl で確認。tsc・`cdk synth --context stage=dev` 成功 |
+| T-042 | 2026-12-07 | README（仕組み・出力・Claude への登録は URL だけ・許可リストと Web 型クライアント・DCR に対応しないクライアント・旧 URL からの移行・DCR クライアントの棚卸し・トラブルシューティング 2 行）、SECURITY.md の対象範囲、構成図（CloudFront → Lambda pre-token、矢印のラベル。drawio CLI で SVG を図データ埋め込みで再出力し、PNG で目視確認）、`.spec/templates/design.md` の Cognito の知見（2026-11 の DCR 対応、PRM、許可リスト、循環参照）を更新。grep の残りは README の移行注意（「CloudFront 経由の URL」）と AWS CLI の `--client-id` 引数だけで、いずれも意図どおり |
+| T-041 | 2026-12-07 | REQ-051 の 2 本を書き換え（401 の `resource_metadata` から PRM を引き、`resource` = McpUrl・`authorization_servers` = Cognito の issuer / issuer の `openid-configuration` に S256 と `registration_endpoint`）。デプロイ前の dev（façade）で 2 本とも失敗（Red）、作業ブランチを手元から dev にデプロイした後は正常性テスト 9 本すべて通過（smoke ユーザのトークンにトリガーがクレームを付け、AgentCore が受け入れる） |
+| T-043 | 2026-12-07 | `cdk diff` で User Pool・Runtime が置換されないことを確認してから、手元から dev にデプロイ（`--outputs-file` は prod の出力を消さないようスクラッチに出力）。CLI 確認: open registration で `https://evil.example/cb` と `http://localhost/callback` のクライアントを登録（どちらも 201）。管理者 API で `ALLOW_USER_PASSWORD_AUTH` を足し（Update は未指定項目を既定値に戻すので、既存設定を保って渡し、コールバックが残ることを確認）smoke ユーザで InitiateAuth → 前者は `PreTokenGenerationV2_0 failed ... is not allowed`、後者はアクセストークンに `mcp_client_allowed: "true"` が付き、そのトークンで MCP の `initialize` が 200。作った 2 クライアントは削除。人間が dev に URL だけで接続し（client ID なし、DCR）、ログイン → ツール呼出ができることを確認（案内は claude.ai のカスタムコネクタ。dev の `developer` は仮パスワード失効のため招待メールを再送）。prod への反映は develop へのマージで行う |
